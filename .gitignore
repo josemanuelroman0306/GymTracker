@@ -1,0 +1,24 @@
+.idea/
+# Archivos de configuración local
+local.properties
+*.iml
+
+# Android Studio
+.idea/caches/
+.idea/libraries/
+.idea/modules.xml
+.idea/workspace.xml
+.idea/navEditor.xml
+.idea/assetWizardSettings.xml
+
+# Gradle
+.gradle/
+**/build/
+
+# Archivos generados por Android NDK
+.externalNativeBuild/
+.cxx/
+
+# Otros archivos generados
+captures/
+.DS_Store
