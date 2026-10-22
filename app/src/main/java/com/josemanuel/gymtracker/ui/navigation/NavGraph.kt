@@ -44,6 +44,7 @@ import com.josemanuel.gymtracker.data.repository.RoutineRepository
 import com.josemanuel.gymtracker.data.repository.WorkoutRepository
 import com.josemanuel.gymtracker.data.local.entity.WorkoutEntity
 import com.josemanuel.gymtracker.data.local.entity.WorkoutSetEntity
+import kotlinx.coroutines.flow.first
 import java.util.Date
 
 @Composable
@@ -383,14 +384,21 @@ fun GymTrackerNavGraph(
                         navController.navigate("routine/${routine.id}/edit")
                     },
                     onDelete = {
-                        routines = routines.filter { currentRoutine ->
-                            currentRoutine.id != routine.id
-                        }
+                        coroutineScope.launch {
+                            val routineEntity = routineRepository
+                                .getAllRoutines()
+                                .first()
+                                .firstOrNull { it.id == routine.id }
 
-                        navController.popBackStack(
-                            Routes.ROUTINES,
-                            inclusive = false
-                        )
+                            if (routineEntity != null) {
+                                routineRepository.deleteRoutine(routineEntity)
+                            }
+
+                            navController.popBackStack(
+                                Routes.ROUTINES,
+                                inclusive = false
+                            )
+                        }
                     },
                     onAddExercise = {
                         navController.navigate(
@@ -502,18 +510,39 @@ fun GymTrackerNavGraph(
                     onBack = {
                         navController.popBackStack()
                     },
-                    onSave = { updatedRoutine ->
-                        routines = routines.map { currentRoutine ->
-                            if (currentRoutine.id == updatedRoutine.id) {
-                                updatedRoutine
-                            } else {
-                                currentRoutine
-                            }
-                        }
 
-                        navController.popBackStack()
-                    }
-                )
+                    onSave = { updatedRoutine ->
+                        coroutineScope.launch {
+                            // Guardar el nombre de la rutina en Room.
+                            routineRepository.updateRoutine(
+                                com.josemanuel.gymtracker.data.local.entity.RoutineEntity(
+                                    id = updatedRoutine.id,
+                                    name = updatedRoutine.name
+                                )
+                            )
+
+                            // Sustituir los ejercicios asociados por los de la edición.
+                            routineRepository.removeAllExercisesFromRoutine(
+                                updatedRoutine.id
+                            )
+
+                            updatedRoutine.exercises.forEachIndexed { index, exercise ->
+                                val exerciseId = exercise.exerciseId
+
+                                if (exerciseId != null) {
+                                    routineRepository.addExerciseToRoutine(
+                                        routineId = updatedRoutine.id,
+                                        exerciseId = exerciseId,
+                                        position = index
+                                    )
+                                }
+                            }
+
+                            navController.popBackStack()
+                        }
+                    },
+
+                    )
             } else {
                 androidx.compose.material3.Text(
                     text = "No se ha encontrado la rutina."
