@@ -14,9 +14,12 @@ object DatabaseProvider {
                 context.applicationContext,
                 GymTrackerDatabase::class.java,
                 "gymtracker_database"
-            ).build().also { database ->
-                INSTANCE = database
-            }
+            )
+                .fallbackToDestructiveMigration(true)
+                .build()
+                .also { database ->
+                    INSTANCE = database
+                }
         }
     }
 }

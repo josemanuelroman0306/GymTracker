@@ -29,5 +29,7 @@ data class WorkoutEntity(
 
     val startTime: Long,
 
-    val endTime: Long
+    val endTime: Long,
+
+    val isCompleted: Boolean = true
 )

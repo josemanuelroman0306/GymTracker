@@ -58,8 +58,10 @@ import kotlinx.coroutines.delay
 @Composable
 fun WorkoutScreen(
     onBack: () -> Unit,
+    onDiscardWorkout: () -> Unit,
     onFinishWorkout: (Long) -> Unit,
     workoutStartTime: Long,
+    workoutStartTimestamp: Long,
     onAddExercise: () -> Unit,
     selectedExercise: String?,
     selectedExerciseId: Int?,
@@ -68,18 +70,18 @@ fun WorkoutScreen(
     onExercisesChange: (List<WorkoutExercise>) -> Unit
 ) {
     var currentTime by remember {
-        mutableStateOf(SystemClock.elapsedRealtime())
+        mutableStateOf(System.currentTimeMillis())
     }
 
-    LaunchedEffect(workoutStartTime) {
+    LaunchedEffect(workoutStartTimestamp) {
         while (true) {
-            currentTime = SystemClock.elapsedRealtime()
+            currentTime = System.currentTimeMillis()
             delay(1000L)
         }
     }
 
     val elapsedSeconds = (
-            (currentTime - workoutStartTime) / 1000L
+            (currentTime - workoutStartTimestamp) / 1000L
             ).coerceAtLeast(0L)
 
     val hours = elapsedSeconds / 3600
@@ -483,7 +485,7 @@ fun WorkoutScreen(
                 TextButton(
                     onClick = {
                         showDiscardWorkoutDialog = false
-                        onBack()
+                        onDiscardWorkout()
                     }
                 ) {
                     Text("Descartar")

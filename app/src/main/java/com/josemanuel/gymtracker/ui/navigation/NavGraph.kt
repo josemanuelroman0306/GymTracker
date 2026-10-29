@@ -45,6 +45,14 @@ import com.josemanuel.gymtracker.data.repository.WorkoutRepository
 import com.josemanuel.gymtracker.data.local.entity.WorkoutEntity
 import com.josemanuel.gymtracker.data.local.entity.WorkoutSetEntity
 import kotlinx.coroutines.flow.first
+import com.josemanuel.gymtracker.data.local.entity.WorkoutExerciseEntity
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Job
+import androidx.compose.runtime.rememberCoroutineScope
 import java.util.Date
 
 @Composable
@@ -54,6 +62,7 @@ fun GymTrackerNavGraph(
 ) {
 
     val context = LocalContext.current
+
 
     val exerciseRepository = remember(context) {
         ExerciseRepository(
@@ -76,7 +85,8 @@ fun GymTrackerNavGraph(
         WorkoutRepository(
             database = database,
             workoutDao = database.workoutDao(),
-            workoutSetDao = database.workoutSetDao()
+            workoutSetDao = database.workoutSetDao(),
+            workoutExerciseDao = database.workoutExerciseDao()
         )
     }
 
@@ -90,29 +100,88 @@ fun GymTrackerNavGraph(
     }
 
     LaunchedEffect(savedWorkouts, exerciseRepository) {
-        historyWorkouts = savedWorkouts.mapNotNull { savedWorkout ->
-            workoutRepository.getWorkoutWithExercises(
-                workoutId = savedWorkout.id,
+        historyWorkouts = savedWorkouts
+            .filter { it.isCompleted }
+            .mapNotNull { savedWorkout ->
+                workoutRepository.getWorkoutWithExercises(
+                    workoutId = savedWorkout.id,
+                    exerciseRepository = exerciseRepository
+                )
+            }
+    }
+
+
+    var workoutStartTime by remember { mutableStateOf(0L) }
+    var workoutStartTimestamp by remember { mutableStateOf(0L) }
+    var activeWorkoutId by remember { mutableStateOf<Int?>(null) }
+    var recoveryHandled by remember { mutableStateOf(false) }
+    val workoutSyncMutex = remember { Mutex() }
+    var workoutSyncJob by remember {
+        mutableStateOf<Job?>(null)
+    }
+
+    var workoutSyncFailed by remember {
+        mutableStateOf(false)
+    }
+    var isFinishingWorkout by remember {
+        mutableStateOf(false)
+    }
+
+    val coroutineScope = rememberCoroutineScope()
+
+    suspend fun discardActiveWorkout() {
+        val workoutId = activeWorkoutId ?: return
+
+        val workout = workoutRepository.getWorkoutById(workoutId)
+
+        if (workout != null) {
+            workoutRepository.deleteWorkout(workout)
+        }
+
+        activeWorkoutId = null
+        workoutStartTimestamp = 0L
+    }
+
+    var workoutDurationSeconds by remember { mutableStateOf(0L) }
+    var workoutExercises by remember { mutableStateOf(emptyList<WorkoutExercise>()) }
+
+
+    LaunchedEffect(workoutRepository, exerciseRepository) {
+        if (recoveryHandled) return@LaunchedEffect
+
+        val initialWorkouts = workoutRepository
+            .getAllWorkouts()
+            .first()
+
+        val pendingWorkout = initialWorkouts
+            .filter { !it.isCompleted }
+            .maxByOrNull { it.startTime }
+
+        if (pendingWorkout != null && activeWorkoutId == null) {
+            val recoveredWorkout = workoutRepository.getWorkoutWithExercises(
+                workoutId = pendingWorkout.id,
                 exerciseRepository = exerciseRepository
             )
+
+            if (recoveredWorkout != null) {
+                activeWorkoutId = pendingWorkout.id
+                workoutStartTimestamp = pendingWorkout.startTime
+                workoutStartTime = SystemClock.elapsedRealtime()
+                workoutExercises = recoveredWorkout.exercises
+
+                navController.navigate(Routes.WORKOUT) {
+                    popUpTo(Routes.HOME) {
+                        inclusive = false
+                    }
+                    launchSingleTop = true
+                }
+            }
         }
+
+        recoveryHandled = true
     }
 
-    var workoutStartTime by remember {
-        mutableStateOf(0L)
-    }
 
-    var workoutStartTimestamp by remember {
-        mutableStateOf(0L)
-    }
-
-    var workoutDurationSeconds by remember {
-        mutableStateOf(0L)
-    }
-
-    var workoutExercises by remember {
-        mutableStateOf(emptyList<WorkoutExercise>())
-    }
 
     var completedWorkouts by remember {
         mutableStateOf(emptyList<Workout>())
@@ -125,7 +194,58 @@ fun GymTrackerNavGraph(
     var exercises by remember {
         mutableStateOf(emptyList<Exercise>())
     }
-    val coroutineScope = rememberCoroutineScope()
+    //val coroutineScope = rememberCoroutineScope()
+
+    fun syncCurrentWorkout(updatedExercises: List<WorkoutExercise>) {
+        val workoutId = activeWorkoutId ?: return
+
+        if (workoutSyncFailed) return
+
+        val workoutExercisesToSave = updatedExercises.mapIndexedNotNull { index, exercise ->
+            val exerciseId = exercise.exerciseId ?: return@mapIndexedNotNull null
+
+            WorkoutExerciseEntity(
+                workoutId = workoutId,
+                exerciseId = exerciseId,
+                position = index
+            )
+        }
+
+        val workoutSets = updatedExercises.flatMap { exercise ->
+            val exerciseId = exercise.exerciseId ?: return@flatMap emptyList()
+
+            exercise.sets.map { set ->
+                WorkoutSetEntity(
+                    workoutId = workoutId,
+                    exerciseId = exerciseId,
+                    setNumber = set.setNumber,
+                    weight = set.weight.toFloat(),
+                    repetitions = set.repetitions
+                )
+            }
+        }
+
+        val previousSyncJob = workoutSyncJob
+
+        workoutSyncJob = coroutineScope.launch {
+            previousSyncJob?.join()
+
+            try {
+                workoutSyncMutex.withLock {
+                    workoutRepository.syncWorkout(
+                        workoutId = workoutId,
+                        exercises = workoutExercisesToSave,
+                        sets = workoutSets
+                    )
+                }
+                workoutSyncFailed = false
+            } catch (e: Exception) {
+                e.printStackTrace()
+                workoutSyncFailed = true
+            }
+        }
+
+    }
 
     LaunchedEffect(exerciseRepository) {
         exerciseRepository.seedInitialExercisesIfNeeded()
@@ -181,9 +301,9 @@ fun GymTrackerNavGraph(
                 onBack = {
                     navController.popBackStack()
                 },
-                onRoutineSelected = { routine ->
 
-                    workoutExercises = routine.exercises.mapIndexed { index, exercise ->
+                onRoutineSelected = { routine ->
+                    val initialExercises = routine.exercises.mapIndexed { index, exercise ->
                         WorkoutExercise(
                             id = index + 1,
                             name = exercise.name,
@@ -192,13 +312,46 @@ fun GymTrackerNavGraph(
                         )
                     }
 
+                    workoutExercises = initialExercises
                     workoutStartTime = SystemClock.elapsedRealtime()
                     workoutStartTimestamp = System.currentTimeMillis()
 
-                    navController.navigate(Routes.WORKOUT)
+                    coroutineScope.launch {
+                        val workoutEntity = WorkoutEntity(
+                            routineId = routine.id,
+                            startTime = workoutStartTimestamp,
+                            endTime = 0L,
+                            isCompleted = false
+                        )
+
+                        val workoutId = workoutRepository.saveWorkout(
+                            workout = workoutEntity,
+                            sets = emptyList()
+                        )
+
+                        workoutRepository.saveWorkoutExercises(
+                            workoutId = workoutId,
+                            exercises = initialExercises.mapIndexedNotNull { index, exercise ->
+                                val exerciseId = exercise.exerciseId
+                                    ?: return@mapIndexedNotNull null
+
+                                WorkoutExerciseEntity(
+                                    workoutId = workoutId,
+                                    exerciseId = exerciseId,
+                                    position = index
+                                )
+                            }
+                        )
+
+                        activeWorkoutId = workoutId
+                        navController.navigate(Routes.WORKOUT)
+                    }
                 }
+
             )
         }
+
+
 
         composable(Routes.WORKOUT) { backStackEntry ->
             // Entrenamiento
@@ -213,55 +366,91 @@ fun GymTrackerNavGraph(
             WorkoutScreen(
                 onBack = {
                     navController.popBackStack()
-                },
-                onFinishWorkout = { duration ->
-                    workoutDurationSeconds = duration
-
-                    val completedAt = System.currentTimeMillis()
-
-                    val completedWorkout = Workout(
-                        id = (completedWorkouts.maxOfOrNull { it.id } ?: 0) + 1,
-                        completedAt = completedAt,
-                        durationSeconds = duration,
-                        exercises = workoutExercises
-                    )
-
-                    completedWorkouts = completedWorkouts + completedWorkout
-
+                },onDiscardWorkout = {
                     coroutineScope.launch {
-                        val workoutEntity = WorkoutEntity(
-                            routineId = null,
-                            startTime = workoutStartTimestamp,
-                            endTime = completedAt
+                        discardActiveWorkout()
+                        navController.popBackStack()
+                    }
+                },
+
+                onFinishWorkout = { duration ->
+                    if (!isFinishingWorkout) {
+                        isFinishingWorkout = true
+                        workoutDurationSeconds = duration
+
+                        val completedAt = System.currentTimeMillis()
+
+                        val completedWorkout = Workout(
+                            id = (completedWorkouts.maxOfOrNull { it.id } ?: 0) + 1,
+                            completedAt = completedAt,
+                            durationSeconds = duration,
+                            exercises = workoutExercises
                         )
 
-                        val workoutSets = workoutExercises.flatMap { exercise ->
-                            val exerciseId = exercise.exerciseId
 
-                            if (exerciseId == null) {
-                                emptyList()
-                            } else {
-                                exercise.sets.map { set ->
-                                    WorkoutSetEntity(
-                                        workoutId = 0,
-                                        exerciseId = exerciseId,
-                                        setNumber = set.setNumber,
-                                        weight = set.weight.toFloat(),
-                                        repetitions = set.repetitions
+                        coroutineScope.launch {
+                            val workoutId = activeWorkoutId ?: return@launch
+
+                            val syncJob = workoutSyncJob
+
+                            syncJob?.join()
+
+                            if (workoutSyncFailed) {
+                                return@launch
+                            }
+
+                            try {
+                                val existingWorkout = workoutRepository
+                                    .getWorkoutById(workoutId)
+                                    ?: return@launch
+
+                                val workoutSets = workoutExercises.flatMap { exercise ->
+                                    val exerciseId = exercise.exerciseId
+
+                                    if (exerciseId == null) {
+                                        emptyList()
+                                    } else {
+                                        exercise.sets.map { set ->
+                                            WorkoutSetEntity(
+                                                workoutId = workoutId,
+                                                exerciseId = exerciseId,
+                                                setNumber = set.setNumber,
+                                                weight = set.weight.toFloat(),
+                                                repetitions = set.repetitions
+                                            )
+                                        }
+                                    }
+                                }
+
+                                val saved = workoutSyncMutex.withLock {
+                                    workoutRepository.finishWorkout(
+                                        workoutId = workoutId,
+                                        sets = workoutSets,
+                                        completedAt = completedAt
                                     )
                                 }
+
+                                if (!saved) {
+                                    isFinishingWorkout = false
+                                    return@launch
+                                }
+
+                                // Limpiar la sesión activa solo después de guardar.
+                                activeWorkoutId = null
+
+                                // Actualizar el historial y abrir el resumen.
+                                completedWorkouts = completedWorkouts + completedWorkout
+                                navController.navigate("workout_summary/current")
+
+                            } catch (e: Exception) {
+                                e.printStackTrace()
+                                isFinishingWorkout = false
                             }
                         }
-
-                        workoutRepository.saveWorkout(
-                            workout = workoutEntity,
-                            sets = workoutSets
-                        )
                     }
-
-                    navController.navigate("workout_summary/current")
                 },
                 workoutStartTime = workoutStartTime,
+                workoutStartTimestamp = workoutStartTimestamp,
                 onAddExercise = {
                     navController.navigate(Routes.EXERCISE_SELECTION)
                 },
@@ -274,6 +463,7 @@ fun GymTrackerNavGraph(
                 exercises = workoutExercises,
                 onExercisesChange = { updatedExercises ->
                     workoutExercises = updatedExercises
+                    syncCurrentWorkout(updatedExercises)
                 }
             )
         }
@@ -362,8 +552,9 @@ fun GymTrackerNavGraph(
             if (routine != null) {
                 RoutineDetailScreen(
                     routine = routine,
+
                     onStartWorkout = {
-                        workoutExercises = routine.exercises.mapIndexed { index, exercise ->
+                        val initialExercises = routine.exercises.mapIndexed { index, exercise ->
                             WorkoutExercise(
                                 id = index + 1,
                                 name = exercise.name,
@@ -372,11 +563,42 @@ fun GymTrackerNavGraph(
                             )
                         }
 
+                        workoutExercises = initialExercises
                         workoutStartTime = SystemClock.elapsedRealtime()
                         workoutStartTimestamp = System.currentTimeMillis()
 
-                        navController.navigate(Routes.WORKOUT)
+                        coroutineScope.launch {
+                            val workoutEntity = WorkoutEntity(
+                                routineId = routine.id,
+                                startTime = workoutStartTimestamp,
+                                endTime = 0L,
+                                isCompleted = false
+                            )
+
+                            val workoutId = workoutRepository.saveWorkout(
+                                workout = workoutEntity,
+                                sets = emptyList()
+                            )
+
+                            workoutRepository.saveWorkoutExercises(
+                                workoutId = workoutId,
+                                exercises = initialExercises.mapIndexedNotNull { index, exercise ->
+                                    val exerciseId = exercise.exerciseId
+                                        ?: return@mapIndexedNotNull null
+
+                                    WorkoutExerciseEntity(
+                                        workoutId = workoutId,
+                                        exerciseId = exerciseId,
+                                        position = index
+                                    )
+                                }
+                            )
+
+                            activeWorkoutId = workoutId
+                            navController.navigate(Routes.WORKOUT)
+                        }
                     },
+
                     onBack = {
                         navController.popBackStack()
                     },
